@@ -1,8 +1,6 @@
 // Ember Paper Bot: paper-money scalper for pump.fun bonding-curve replays.
 // Rotates through early curves with 0.01 SOL floors so the round-trip guardrail can clear.
-// Buys early coins once the size cap clears 0.01 SOL and recent flow is buy-led,
-// then sells on a modest mark-up, a stall, or sell-led flow so it can rotate
-// through many mints. Deterministic: no clock, no env, no Math.random.
+// Selective entries: wait for buy-led flow, stake larger, sell on a clearer mark-up or washout.
 import {
   BPS,
   LAMPORTS_PER_SOL,
@@ -10,13 +8,14 @@ import {
 } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
-const MIN_BUY = LAMPORTS_PER_SOL / 100n; // 0.01 SOL — round-trip floor
-const STAKE = LAMPORTS_PER_SOL / 20n; // 0.05 SOL per buy when the cap allows
-const MAX_SLIPPAGE_BPS = 2_500;
-const TAKE_PROFIT_BPS = 600n; // ~6% above cost before fees
-const STOP_BPS = 1_200n; // cut if mark falls ~12% under cost
-const MAX_HOLD_SLOTS = 2_400; // rotate if a hold goes cold
-const MIN_TRADES_BEFORE_BUY = 2;
+const MIN_BUY = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
+const STAKE = LAMPORTS_PER_SOL / 10n; // 0.1 SOL
+const MAX_SLIPPAGE_BPS = 2_000;
+const TAKE_PROFIT_BPS = 1_200n; // ~12%
+const STOP_BPS = 1_800n; // ~18%
+const MAX_HOLD_SLOTS = 4_000;
+const MIN_TRADES_BEFORE_BUY = 4;
+const MIN_BATCH_BUY_SOL = LAMPORTS_PER_SOL / 50n; // 0.02 SOL of buys in-batch
 
 type Track = {
   buySlot: number;
@@ -27,19 +26,18 @@ type Track = {
 
 const candidates = new Set<Pubkey>();
 const tracks = new Map<Pubkey, Track>();
-const decided = new Set<Pubkey>(); // bought or skipped forever
+const decided = new Set<Pubkey>();
 
 function quoteForSell(state: BotState, mint: Pubkey, tokens: bigint): bigint {
   const curve = state.curves.get(mint);
   if (curve === undefined || curve.complete || tokens <= 0n) return 0n;
-  // Constant-product sell against virtual reserves (pre-fee estimate).
   const vt = curve.virtual_token_reserves;
   const vq = curve.virtual_quote_reserves;
   if (vt <= 0n || vq <= 0n) return 0n;
   return (tokens * vq) / (vt + tokens);
 }
 
-function buyPressure(batch: Batch, mint: Pubkey): { buys: number; sells: number; buySol: bigint; sellSol: bigint } {
+function buyPressure(batch: Batch, mint: Pubkey) {
   let buys = 0;
   let sells = 0;
   let buySol = 0n;
@@ -66,7 +64,6 @@ await runBot({
     let slots = caps.max_open_positions - state.committedPositionCount();
     const orders: OrderInput[] = [];
 
-    // Refresh tracks from fills / positions.
     for (const [mint, holding] of state.positions) {
       const prior = tracks.get(mint);
       if (prior === undefined) {
@@ -87,7 +84,6 @@ await runBot({
       if (!state.positions.has(mint)) tracks.delete(mint);
     }
 
-    // Discover new curves.
     for (const e of batch.events) {
       if (e.event === 'CreateEvent' && !decided.has(e.mint)) candidates.add(e.mint);
       if (e.event === 'CompleteEvent') {
@@ -96,14 +92,12 @@ await runBot({
       }
     }
 
-    // Sells first: free slots and cash.
     for (const [mint, track] of tracks) {
       if (orders.length >= caps.max_orders_per_batch) break;
       const holding = state.positions.get(mint);
       const curve = state.curves.get(mint);
       if (holding === undefined || holding.token_amount <= 0n) continue;
       if (curve === undefined || curve.complete) continue;
-      // Skip if a sell is already pending.
       let pendingSell = false;
       for (const p of state.pending.values()) {
         if (p.order.side === 'sell' && p.order.mint === mint) pendingSell = true;
@@ -115,25 +109,24 @@ await runBot({
       const { sells, buySol, sellSol } = buyPressure(batch, mint);
       const takeProfit = mark * BPS >= track.cost * (BPS + TAKE_PROFIT_BPS);
       const stop = mark * BPS <= track.cost * (BPS - STOP_BPS);
-      const stalled = held >= MAX_HOLD_SLOTS && mark <= track.peak;
-      const flowOut = sells > 0 && sellSol > buySol;
-      if (takeProfit || stop || stalled || flowOut) {
+      const stalled = held >= MAX_HOLD_SLOTS;
+      const washout = sells >= 2 && sellSol > buySol * 2n;
+      if (takeProfit || stop || stalled || washout) {
         orders.push({
           side: 'sell',
           mint,
           token_amount: holding.token_amount,
           max_slippage_bps: MAX_SLIPPAGE_BPS,
         });
-        free += 0n; // cash returns on fill; do not double-count
         slots += 1;
       }
     }
 
-    // Buys: rotate into fresh curves with buy-led flow.
     for (const e of batch.events) {
       if (orders.length >= caps.max_orders_per_batch) break;
       const mint = e.mint;
       if (!candidates.has(mint) || decided.has(mint)) continue;
+      if (e.event !== 'TradeEvent' || !e.is_buy) continue;
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) {
         candidates.delete(mint);
@@ -145,21 +138,13 @@ await runBot({
       if (cap < MIN_BUY) continue;
 
       const { buys, buySol, sellSol } = buyPressure(batch, mint);
-      // Prefer coins that are still being bought in this batch.
-      if (buys === 0 && e.event !== 'TradeEvent') continue;
-      if (sellSol > buySol && buys === 0) {
-        candidates.delete(mint);
-        decided.add(mint);
-        continue;
-      }
+      if (buys < 2 || buySol < MIN_BATCH_BUY_SOL || sellSol >= buySol) continue;
 
       candidates.delete(mint);
       decided.add(mint);
       let amount = STAKE < cap ? STAKE : cap;
       if (amount < MIN_BUY) continue;
-      if (slots <= 0 || free < amount + tx) continue;
-      // Leave a little cash for fees on the exit.
-      if (free - amount - tx < tx) continue;
+      if (slots <= 0 || free < amount + tx * 2n) continue;
 
       orders.push({
         side: 'buy',
