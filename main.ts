@@ -1,4 +1,5 @@
 // Ember Paper Bot: paper-money scalper for pump.fun bonding-curve replays.
+// Rotates through early curves with 0.01 SOL floors so the round-trip guardrail can clear.
 // Buys early coins once the size cap clears 0.01 SOL and recent flow is buy-led,
 // then sells on a modest mark-up, a stall, or sell-led flow so it can rotate
 // through many mints. Deterministic: no clock, no env, no Math.random.
