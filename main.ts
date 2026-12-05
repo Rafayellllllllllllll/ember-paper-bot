@@ -10,10 +10,10 @@ import {
 import type { BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
 const MIN_BUY = LAMPORTS_PER_SOL / 100n;
-const STAKE = LAMPORTS_PER_SOL / 8n; // 0.125 SOL
+const STAKE = LAMPORTS_PER_SOL / 6n; // ~0.167 SOL
 const MAX_SLIPPAGE_BPS = 10_000;
-const TAKE_PROFIT_BPS = 800n; // 8%
-const STOP_BPS = 2_000n; // 20%
+const TAKE_PROFIT_BPS = 1_200n; // 12%
+const STOP_BPS = 1_500n; // 15%
 const TARGET_ROUND_TRIPS = 28;
 
 type Track = { buySlot: number; cost: bigint };
@@ -114,6 +114,7 @@ await runBot({
         decided.add(mint);
         continue;
       }
+      if (curve.trades < 1) continue;
       const cap = state.maxBuyLamports(mint);
       if (cap < MIN_BUY) continue;
       candidates.delete(mint);
