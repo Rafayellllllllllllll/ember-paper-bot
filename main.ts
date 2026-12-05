@@ -1,30 +1,26 @@
 // Ember Paper Bot: paper-money scalper for pump.fun bonding-curve replays.
 // Rotates through early curves with 0.01 SOL floors so the round-trip guardrail can clear.
-// Quiet momentum hold: few buys of 0.2 SOL on buy-led early curves, sell only on a clear
-// mark-up, a hard dump, or a long stall — fees dominate if you churn.
+// Near buy-and-hold: take every eligible early coin once (like the house equal-weight idea),
+// then sell only to free a slot after a mark-up, a hard stop, or a timed rotate — enough
+// round trips for the 20-mint guardrail without fee-churn.
 import {
   BPS,
   LAMPORTS_PER_SOL,
   runBot,
 } from './vendor/makefun-bot.ts';
-import type { Batch, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
+import type { BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
 const MIN_BUY = LAMPORTS_PER_SOL / 100n;
-const STAKE = LAMPORTS_PER_SOL / 5n; // 0.2 SOL
-const MAX_SLIPPAGE_BPS = 1_500;
-const TAKE_PROFIT_BPS = 2_500n; // 25%
-const STOP_BPS = 2_500n; // 25%
-const MAX_HOLD_SLOTS = 12_000;
-const MIN_TRADES_BEFORE_BUY = 3;
-const MIN_BATCH_BUY_SOL = LAMPORTS_PER_SOL / 20n; // 0.05 SOL buys in this batch
+const STAKE = (LAMPORTS_PER_SOL * 3n) / 20n; // 0.15 SOL
+const MAX_SLIPPAGE_BPS = 10_000; // match equal-weight: do not miss fills on latency
+const TAKE_PROFIT_BPS = 1_500n; // 15%
+const STOP_BPS = 3_000n; // 30%
+const ROTATE_SLOTS = 3_000;
 
-type Track = { buySlot: number; cost: bigint; peak: bigint };
-type Flow = { buys: number; sells: number; buySol: bigint; sellSol: bigint };
-
+type Track = { buySlot: number; cost: bigint };
 const candidates = new Set<Pubkey>();
 const decided = new Set<Pubkey>();
 const tracks = new Map<Pubkey, Track>();
-const flow = new Map<Pubkey, Flow>();
 
 function quoteForSell(state: BotState, mint: Pubkey, tokens: bigint): bigint {
   const curve = state.curves.get(mint);
@@ -33,21 +29,6 @@ function quoteForSell(state: BotState, mint: Pubkey, tokens: bigint): bigint {
   const vq = curve.virtual_quote_reserves;
   if (vt <= 0n || vq <= 0n) return 0n;
   return (tokens * vq) / (vt + tokens);
-}
-
-function addFlow(mint: Pubkey, isBuy: boolean, sol: bigint) {
-  let f = flow.get(mint);
-  if (f === undefined) {
-    f = { buys: 0, sells: 0, buySol: 0n, sellSol: 0n };
-    flow.set(mint, f);
-  }
-  if (isBuy) {
-    f.buys += 1;
-    f.buySol += sol;
-  } else {
-    f.sells += 1;
-    f.sellSol += sol;
-  }
 }
 
 await runBot({
@@ -64,24 +45,20 @@ await runBot({
         candidates.delete(e.mint);
         decided.add(e.mint);
       }
-      if (e.event === 'TradeEvent') addFlow(e.mint, e.is_buy, BigInt(e.sol_amount));
     }
 
     for (const [mint, holding] of state.positions) {
-      const mark = quoteForSell(state, mint, holding.token_amount);
-      const prior = tracks.get(mint);
-      if (prior === undefined) {
-        tracks.set(mint, { buySlot: state.slot, cost: holding.cost_lamports, peak: mark });
+      if (!tracks.has(mint)) {
+        tracks.set(mint, { buySlot: state.slot, cost: holding.cost_lamports });
       } else {
-        prior.cost = holding.cost_lamports;
-        if (mark > prior.peak) prior.peak = mark;
+        tracks.get(mint)!.cost = holding.cost_lamports;
       }
     }
     for (const mint of [...tracks.keys()]) {
       if (!state.positions.has(mint)) tracks.delete(mint);
     }
 
-    // Exits
+    // Sell to rotate / take profit / stop.
     for (const [mint, track] of tracks) {
       if (orders.length >= caps.max_orders_per_batch) break;
       const holding = state.positions.get(mint);
@@ -96,10 +73,10 @@ await runBot({
       const held = state.slot - track.buySlot;
       const take = mark * BPS >= track.cost * (BPS + TAKE_PROFIT_BPS);
       const stop = mark * BPS <= track.cost * (BPS - STOP_BPS);
-      const stall = held >= MAX_HOLD_SLOTS;
-      const f = flow.get(mint);
-      const dump = f !== undefined && f.sellSol > f.buySol && f.sells >= f.buys + 3;
-      if (take || stop || stall || dump) {
+      const rotate = held >= ROTATE_SLOTS;
+      // Prefer taking profit; rotate only if we still need slots for more mints later —
+      // always allow rotate so we can clear the 20-mint round-trip floor.
+      if (take || stop || rotate) {
         orders.push({
           side: 'sell',
           mint,
@@ -110,10 +87,9 @@ await runBot({
       }
     }
 
-    // Entries: only on a buy-heavy batch for a young curve.
+    // Buys: equal-weight style once the size cap clears MIN_BUY.
     for (const e of batch.events) {
       if (orders.length >= caps.max_orders_per_batch) break;
-      if (e.event !== 'TradeEvent' || !e.is_buy) continue;
       const mint = e.mint;
       if (!candidates.has(mint) || decided.has(mint)) continue;
       const curve = state.curves.get(mint);
@@ -122,28 +98,13 @@ await runBot({
         decided.add(mint);
         continue;
       }
-      if (curve.trades < MIN_TRADES_BEFORE_BUY) continue;
       const cap = state.maxBuyLamports(mint);
       if (cap < MIN_BUY) continue;
-      const f = flow.get(mint);
-      if (f === undefined || f.buySol < f.sellSol * 2n || f.buys < 3) continue;
-
-      // Require this batch itself to show real buy interest.
-      let batchBuy = 0n;
-      let batchSell = 0n;
-      for (const ev of batch.events) {
-        if (ev.event !== 'TradeEvent' || ev.mint !== mint) continue;
-        const sol = BigInt(ev.sol_amount);
-        if (ev.is_buy) batchBuy += sol;
-        else batchSell += sol;
-      }
-      if (batchBuy < MIN_BATCH_BUY_SOL || batchSell >= batchBuy) continue;
-
       candidates.delete(mint);
       decided.add(mint);
       const amount = STAKE < cap ? STAKE : cap;
       if (amount < MIN_BUY) continue;
-      if (slots <= 0 || free < amount + tx * 2n) continue;
+      if (slots <= 0 || free < amount + tx) continue;
       orders.push({
         side: 'buy',
         mint,
